@@ -52,13 +52,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Run frontend tests when the web app exists
+      - name: Run frontend tests when test files exist
         run: |
           if [ -f web/package.json ]; then
             npm ci --prefix web
-            npm test --prefix web
+            if find web -path web/node_modules -prune -o -type f -name '*.test.js' -print -quit | grep -q .; then
+              npm test --prefix web
+            else
+              echo "::notice::No frontend test cases exist yet; they will be added with the web phase."
+            fi
           else
-            echo "::notice::No frontend test suite exists yet; it will be added with the web phase."
+            echo "::notice::No frontend package exists yet; it will be added with the web phase."
           fi
 
   docker-build:
