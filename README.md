@@ -28,7 +28,8 @@ depend on them in this foundation phase. PostgreSQL is published on host port `5
 by default; set `POSTGRES_PORT` to override it. Connect from the host at
 `localhost:5433` by default, or `localhost:<POSTGRES_PORT>` when overridden. If you
 set `DATABASE_URL` explicitly, keep its host port in sync. Containers in the Compose
-network should use `postgres:5432`.
+network should use `postgres:5432`. All published Compose services bind to
+`127.0.0.1` only, so they are not exposed on other network interfaces.
 
 Stop the local services with `make down`. This preserves the local database volume.
 
