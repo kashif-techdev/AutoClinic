@@ -16,10 +16,17 @@ from app.config import settings
 from app.db.models import (
     Appointment,
     AppointmentStatus,
+    AuditLog,
     Base,
     Clinic,
+    ConversationSession,
     Doctor,
+    Handoff,
+    HandoffReason,
+    LLMCall,
+    Message,
     Patient,
+    Reminder,
     Slot,
     Specialty,
 )
@@ -37,6 +44,15 @@ CORE_TABLES = {
     "patients",
     "appointments",
 }
+SUPPORTING_TABLES = {
+    "sessions",
+    "messages",
+    "handoffs",
+    "reminders",
+    "audit_logs",
+    "llm_calls",
+}
+ALL_TABLES = CORE_TABLES | SUPPORTING_TABLES
 
 
 @dataclass(frozen=True)
@@ -157,10 +173,10 @@ def test_fresh_database_migrates_up_down_and_up_again(
     engine, config = migrated_database
 
     command.downgrade(config, "base")
-    assert not (set(inspect(engine).get_table_names()) & CORE_TABLES)
+    assert not (set(inspect(engine).get_table_names()) & ALL_TABLES)
 
     command.upgrade(config, "head")
-    assert CORE_TABLES <= set(inspect(engine).get_table_names())
+    assert ALL_TABLES <= set(inspect(engine).get_table_names())
 
 
 def test_migrated_schema_matches_model_metadata(
@@ -287,3 +303,87 @@ def test_patient_phone_hash_is_unique(
         ),
         "uq_patients_phone_hash",
     )
+
+
+def test_session_and_appointment_deletes_apply_retention_rules(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    expires_at = datetime.now(UTC) + timedelta(days=1)
+
+    with Session(engine) as session:
+        conversation = ConversationSession(
+            patient_id=records.patient_id, language="en", expires_at=expires_at
+        )
+        appointment = Appointment(
+            patient_id=records.patient_id, slot_id=records.slot_id
+        )
+        session.add_all([conversation, appointment])
+        session.flush()
+
+        message = Message(
+            session_id=conversation.id, role="user", content_masked="[MASKED]"
+        )
+        handoff = Handoff(
+            session_id=conversation.id,
+            reason=HandoffReason.AMBIGUOUS,
+            summary_masked="[MASKED]",
+        )
+        audit_log = AuditLog(
+            session_id=conversation.id,
+            actor="system",
+            action="test",
+            entity="session",
+            metadata_json_masked={"content": "[MASKED]"},
+        )
+        llm_call = LLMCall(
+            session_id=conversation.id,
+            role="fast",
+            provider="test",
+            model="synthetic",
+            input_tokens=1,
+            output_tokens=1,
+            latency_ms=1,
+            error_code=None,
+        )
+        reminder = Reminder(
+            appointment_id=appointment.id,
+            send_at=expires_at,
+            channel="email",
+            payload_json={"content": "[MASKED]"},
+        )
+        session.add_all([message, handoff, audit_log, llm_call, reminder])
+        session.flush()
+        ids = (
+            conversation.id,
+            appointment.id,
+            message.id,
+            handoff.id,
+            audit_log.id,
+            llm_call.id,
+            reminder.id,
+        )
+        session.commit()
+
+    (
+        session_id,
+        appointment_id,
+        message_id,
+        handoff_id,
+        audit_id,
+        call_id,
+        reminder_id,
+    ) = ids
+    with Session(engine) as session:
+        session.delete(session.get(ConversationSession, session_id))
+        session.commit()
+        assert session.get(Message, message_id) is None
+        assert session.get(Handoff, handoff_id).session_id is None
+        assert session.get(AuditLog, audit_id).session_id is None
+        assert session.get(LLMCall, call_id).session_id is None
+
+    with Session(engine) as session:
+        session.delete(session.get(Appointment, appointment_id))
+        session.commit()
+        assert session.get(Reminder, reminder_id) is None

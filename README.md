@@ -39,6 +39,9 @@ The backend tests include PostgreSQL integration cases and create/drop isolated
 they never migrate or modify the `autoclinic` development database. Set
 `TEST_DATABASE_ADMIN_URL` if the local Compose credentials or port differ from the
 defaults.
+Messages are deleted with their session and reminders with their appointment;
+handoffs, audit entries, and LLM usage records are retained with a null session
+reference. Session records are retained if their patient is deleted.
 
 ## Safety and privacy
 

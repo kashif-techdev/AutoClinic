@@ -3,7 +3,13 @@
 from app.db.models import (
     Appointment,
     AppointmentStatus,
+    AuditLog,
     Base,
+    Handoff,
+    HandoffReason,
+    HandoffStatus,
+    LLMCall,
+    Message,
     SlotStatus,
 )
 
@@ -16,6 +22,12 @@ def test_core_models_register_expected_tables() -> None:
         "slots",
         "patients",
         "appointments",
+        "sessions",
+        "messages",
+        "handoffs",
+        "reminders",
+        "audit_logs",
+        "llm_calls",
     }
 
 
@@ -43,3 +55,21 @@ def test_database_enum_values_match_schema_contract() -> None:
         "completed",
         "no_show",
     ]
+    assert [reason.value for reason in HandoffReason] == [
+        "emergency",
+        "clinical",
+        "ambiguous",
+        "user_request",
+        "kb_miss",
+    ]
+    assert [status.value for status in HandoffStatus] == ["open", "resolved"]
+
+
+def test_persisted_message_and_audit_content_is_explicitly_masked() -> None:
+    assert "content_masked" in Message.__table__.c
+    assert "content" not in Message.__table__.c
+    assert "summary_masked" in Handoff.__table__.c
+    assert "metadata_json_masked" in AuditLog.__table__.c
+    assert "metadata_json" not in AuditLog.__table__.c
+    assert "error_code" in LLMCall.__table__.c
+    assert "error" not in LLMCall.__table__.c
