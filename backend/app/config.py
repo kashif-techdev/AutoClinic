@@ -1,7 +1,9 @@
 """Environment-backed settings for the application."""
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+DEV_PHONE_HASH_KEY = "autoclinic-dev-only-phone-hash-key"
 
 
 @dataclass(frozen=True)
@@ -17,10 +19,18 @@ class Settings:
     redis_url: str = "redis://localhost:6379/0"
     smtp_host: str = "localhost"
     smtp_port: int = 1025
+    phone_hash_key: str = field(default=DEV_PHONE_HASH_KEY, repr=False)
 
     @classmethod
     def from_environment(cls) -> "Settings":
         """Read supported settings from environment variables."""
+        environment = os.getenv("ENV", "dev")
+        phone_hash_key = os.getenv("PHONE_HASH_KEY")
+        if not phone_hash_key:
+            if environment != "dev":
+                raise ValueError("PHONE_HASH_KEY is required when ENV is not dev")
+            phone_hash_key = DEV_PHONE_HASH_KEY
+
         smtp_port = os.getenv("SMTP_PORT", "1025")
         try:
             parsed_smtp_port = int(smtp_port)
@@ -34,7 +44,7 @@ class Settings:
             raise ValueError("POSTGRES_PORT must be an integer") from exc
 
         return cls(
-            environment=os.getenv("ENV", "dev"),
+            environment=environment,
             log_level=os.getenv("LOG_LEVEL", "INFO"),
             database_url=os.getenv("DATABASE_URL")
             or (
@@ -44,6 +54,7 @@ class Settings:
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             smtp_host=os.getenv("SMTP_HOST", "localhost"),
             smtp_port=parsed_smtp_port,
+            phone_hash_key=phone_hash_key,
         )
 
 
