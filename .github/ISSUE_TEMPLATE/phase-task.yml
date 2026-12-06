@@ -1,0 +1,35 @@
+name: Phase task
+description: Track implementation work for an approved AutoClinic build phase.
+title: "chore: "
+labels: ["type: chore"]
+body:
+  - type: markdown
+    attributes:
+      value: "Keep one phase per issue, branch, and pull request. Use synthetic data only."
+  - type: input
+    id: phase
+    attributes:
+      label: Phase
+      placeholder: "Phase 0 — Repo foundation"
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: Link the relevant project requirements and list the intended work.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+    validations:
+      required: true
+  - type: textarea
+    id: safety-cost
+    attributes:
+      label: Safety and cost impact
+      description: Note safety-critical behavior and any change to LLM calls or costs.
+    validations:
+      required: true
