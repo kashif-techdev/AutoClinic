@@ -131,6 +131,7 @@ class Slot(Base):
     __table_args__ = (
         UniqueConstraint("doctor_id", "start_at", name="uq_slots_doctor_start_at"),
         CheckConstraint("end_at > start_at", name="ck_slots_end_after_start"),
+        Index("ix_slots_held_by_session_id", "held_by_session_id"),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -151,6 +152,15 @@ class Slot(Base):
         default=SlotStatus.OPEN,
         server_default=SlotStatus.OPEN.value,
     )
+    held_by_session_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "sessions.id",
+            name="fk_slots_held_by_session_id_sessions",
+            ondelete="SET NULL",
+        ),
+    )
+    held_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Patient(Base):

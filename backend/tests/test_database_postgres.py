@@ -1,13 +1,15 @@
-"""PostgreSQL integration tests for core migrations and constraints."""
+"""PostgreSQL integration tests for migrations, constraints, and scheduling."""
 
 import hashlib
 import hmac
 import os
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -36,10 +38,17 @@ from app.db.models import (
     Specialty,
 )
 from app.db.seed import seed_database
+from app.services.scheduling import (
+    AppointmentStateError,
+    CancellationResult,
+    ConversationSessionError,
+    SchedulingService,
+    SlotUnavailableError,
+)
 from sqlalchemy import create_engine, func, inspect, make_url, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE_TABLES = {
@@ -533,3 +542,239 @@ def test_seed_refuses_non_development_environment() -> None:
             "test",
             "synthetic-test-phone-hash-key",
         )
+
+
+def create_scheduling_session(engine: Engine, expires_at: datetime) -> UUID:
+    with Session(engine) as session:
+        conversation = ConversationSession(language="en", expires_at=expires_at)
+        session.add(conversation)
+        session.commit()
+        return conversation.id
+
+
+def create_alternative_slot(
+    engine: Engine, records: SeededRecords, offset: timedelta
+) -> UUID:
+    with Session(engine) as session:
+        slot = Slot(
+            doctor_id=records.doctor_id,
+            start_at=records.slot_start + offset,
+            end_at=records.slot_start + offset + timedelta(minutes=30),
+        )
+        session.add(slot)
+        session.commit()
+        return slot.id
+
+
+def test_scheduling_search_availability_and_expiring_holds(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    alternative_id = create_alternative_slot(engine, records, timedelta(hours=1))
+    second_alternative_id = create_alternative_slot(engine, records, timedelta(hours=2))
+    sessions = sessionmaker(bind=engine)
+    service = SchedulingService(sessions)
+    now = datetime.now(UTC)
+    first_session_id = create_scheduling_session(engine, now + timedelta(days=1))
+    second_session_id = create_scheduling_session(engine, now + timedelta(days=1))
+
+    doctors = service.search_doctors(
+        specialty="general",
+        name="synthetic test",
+        city="test city",
+        language="en",
+    )
+    assert [doctor.id for doctor in doctors] == [records.doctor_id]
+    assert service.search_doctors(specialty="not a specialty") == []
+
+    available = service.get_available_slots(
+        records.doctor_id,
+        records.slot_start - timedelta(minutes=1),
+        records.slot_start + timedelta(hours=3),
+        now=now,
+    )
+    assert {slot.id for slot in available} == {
+        records.slot_id,
+        alternative_id,
+        second_alternative_id,
+    }
+
+    held = service.hold_slot(records.slot_id, first_session_id, now=now)
+    assert held.status == SlotStatus.HELD
+    assert held.held_by_session_id == first_session_id
+    assert held.held_until == now + timedelta(minutes=5)
+
+    with pytest.raises(SlotUnavailableError) as error:
+        service.hold_slot(records.slot_id, second_session_id, now=now)
+    assert [slot.id for slot in error.value.alternatives] == [
+        alternative_id,
+        second_alternative_id,
+    ]
+    assert [
+        slot.id
+        for slot in service.get_available_slots(
+            records.doctor_id,
+            records.slot_start - timedelta(minutes=1),
+            records.slot_start + timedelta(hours=3),
+            now=now,
+        )
+    ] == [alternative_id, second_alternative_id]
+
+    expired_hold_time = now + timedelta(minutes=6)
+    reclaimed = service.hold_slot(
+        records.slot_id, second_session_id, now=expired_hold_time
+    )
+    assert reclaimed.held_by_session_id == second_session_id
+    with pytest.raises(SlotUnavailableError) as error:
+        service.book_appointment(
+            records.patient_id,
+            records.slot_id,
+            session_id=first_session_id,
+            now=expired_hold_time,
+        )
+    assert [slot.id for slot in error.value.alternatives] == [
+        alternative_id,
+        second_alternative_id,
+    ]
+    appointment = service.book_appointment(
+        records.patient_id,
+        records.slot_id,
+        session_id=second_session_id,
+        now=expired_hold_time,
+    )
+    assert appointment.slot_id == records.slot_id
+    assert appointment.status == AppointmentStatus.CONFIRMED
+
+    expired_session_id = create_scheduling_session(engine, now - timedelta(seconds=1))
+    with pytest.raises(ConversationSessionError):
+        service.hold_slot(alternative_id, expired_session_id, now=now)
+
+    short_slot_id = create_alternative_slot(engine, records, timedelta(hours=3))
+    short_session_id = create_scheduling_session(engine, now + timedelta(minutes=2))
+    short_hold = service.hold_slot(short_slot_id, short_session_id, now=now)
+    assert short_hold.held_until == now + timedelta(minutes=2)
+
+
+def test_scheduling_reschedule_and_cancel_release_slots(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    occupied_slot_id = create_alternative_slot(engine, records, timedelta(hours=1))
+    new_slot_id = create_alternative_slot(engine, records, timedelta(hours=2))
+    sessions = sessionmaker(bind=engine)
+    service = SchedulingService(sessions)
+
+    appointment = service.book_appointment(records.patient_id, records.slot_id)
+    other_patient = Patient(
+        full_name="Synthetic Reschedule Patient",
+        phone_hash=uuid4().hex,
+        phone_last4="0001",
+        dob=date(1991, 1, 1),
+    )
+    with Session(engine) as session:
+        session.add(other_patient)
+        session.flush()
+        other_patient_id = other_patient.id
+        session.commit()
+    competing_appointment = service.book_appointment(other_patient_id, occupied_slot_id)
+    with pytest.raises(SlotUnavailableError):
+        service.reschedule_appointment(appointment.id, occupied_slot_id)
+    with Session(engine) as session:
+        unchanged = session.get(Appointment, appointment.id)
+        assert unchanged is not None and unchanged.slot_id == records.slot_id
+        assert unchanged.status == AppointmentStatus.CONFIRMED
+
+    moved = service.reschedule_appointment(appointment.id, new_slot_id)
+    assert moved.slot_id == new_slot_id
+    with Session(engine) as session:
+        old_slot = session.get(Slot, records.slot_id)
+        new_slot = session.get(Slot, new_slot_id)
+        assert old_slot is not None and old_slot.status == SlotStatus.OPEN
+        assert new_slot is not None and new_slot.status == SlotStatus.BOOKED
+        occupied = session.get(Appointment, competing_appointment.id)
+        assert occupied is not None and occupied.slot_id == occupied_slot_id
+
+    result = service.cancel_appointment(
+        appointment.id,
+        now=records.slot_start + timedelta(hours=2) - timedelta(hours=3),
+    )
+    assert isinstance(result, CancellationResult)
+    assert result.cancelled
+    assert result.handoff_id is None
+    with Session(engine) as session:
+        cancelled = session.get(Appointment, appointment.id)
+        freed_slot = session.get(Slot, new_slot_id)
+        assert cancelled is not None
+        assert cancelled.status == AppointmentStatus.CANCELLED
+        assert cancelled.cancelled_at is not None
+        assert freed_slot is not None and freed_slot.status == SlotStatus.OPEN
+
+    with pytest.raises(AppointmentStateError):
+        service.cancel_appointment(appointment.id)
+
+
+def test_late_cancellation_creates_masked_handoff_without_releasing_slot(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    service = SchedulingService(sessions)
+    appointment = service.book_appointment(records.patient_id, records.slot_id)
+    now = records.slot_start - timedelta(hours=1)
+    conversation_id = create_scheduling_session(engine, now + timedelta(days=1))
+
+    result = service.cancel_appointment(
+        appointment.id,
+        session_id=conversation_id,
+        now=now,
+    )
+
+    assert not result.cancelled
+    assert result.handoff_id is not None
+    with Session(engine) as session:
+        unchanged = session.get(Appointment, appointment.id)
+        slot = session.get(Slot, records.slot_id)
+        handoff = session.get(Handoff, result.handoff_id)
+        assert unchanged is not None
+        assert unchanged.status == AppointmentStatus.CONFIRMED
+        assert slot is not None and slot.status == SlotStatus.BOOKED
+        assert handoff is not None
+        assert handoff.reason == HandoffReason.USER_REQUEST
+        assert handoff.session_id == conversation_id
+        assert "staff review required" in handoff.summary_masked
+
+
+def test_concurrent_bookings_for_one_slot_have_exactly_one_winner(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    service = SchedulingService(sessions)
+    barrier = Barrier(2)
+
+    def attempt_booking(_: int) -> bool:
+        barrier.wait(timeout=10)
+        try:
+            service.book_appointment(records.patient_id, records.slot_id)
+        except SlotUnavailableError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(attempt_booking, range(2)))
+
+    assert sorted(outcomes) == [False, True]
+    with Session(engine) as session:
+        confirmed_count = session.scalar(
+            select(func.count())
+            .select_from(Appointment)
+            .where(
+                Appointment.slot_id == records.slot_id,
+                Appointment.status == AppointmentStatus.CONFIRMED,
+            )
+        )
+        assert confirmed_count == 1
