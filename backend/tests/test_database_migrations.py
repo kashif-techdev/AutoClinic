@@ -16,9 +16,9 @@ def migration_config(output: StringIO) -> Config:
     return config
 
 
-def test_core_migration_is_registered_as_the_initial_revision() -> None:
+def test_core_migration_remains_the_initial_revision() -> None:
     scripts = ScriptDirectory.from_config(migration_config(StringIO()))
-    revision = scripts.get_revision("head")
+    revision = scripts.get_revision("0001_core_database")
 
     assert revision is not None
     assert revision.revision == "0001_core_database"

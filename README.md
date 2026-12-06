@@ -34,6 +34,11 @@ network should use `postgres:5432`. All published Compose services bind to
 Stop the local services with `make down`. This preserves the local database volume.
 After installing dependencies and starting Compose, apply the database schema with
 `alembic upgrade head` from the repository root.
+The backend tests include PostgreSQL integration cases and create/drop isolated
+`autoclinic_test_<id>` databases through the local `postgres` maintenance database;
+they never migrate or modify the `autoclinic` development database. Set
+`TEST_DATABASE_ADMIN_URL` if the local Compose credentials or port differ from the
+defaults.
 
 ## Safety and privacy
 

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -15,6 +16,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     func,
     text,
@@ -81,6 +83,9 @@ class Doctor(Base):
     """A synthetic doctor belonging to a clinic and specialty."""
 
     __tablename__ = "doctors"
+    __table_args__ = (
+        CheckConstraint("fee_pkr >= 0", name="ck_doctors_fee_pkr_nonnegative"),
+    )
 
     id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, default=uuid4
@@ -104,7 +109,10 @@ class Slot(Base):
     """A doctor's appointment slot."""
 
     __tablename__ = "slots"
-    __table_args__ = (Index("ix_slots_doctor_id_start_at", "doctor_id", "start_at"),)
+    __table_args__ = (
+        UniqueConstraint("doctor_id", "start_at", name="uq_slots_doctor_start_at"),
+        CheckConstraint("end_at > start_at", name="ck_slots_end_after_start"),
+    )
 
     id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, default=uuid4
@@ -130,6 +138,7 @@ class Patient(Base):
     """A synthetic patient record with a hashed phone number."""
 
     __tablename__ = "patients"
+    __table_args__ = (UniqueConstraint("phone_hash", name="uq_patients_phone_hash"),)
 
     id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), primary_key=True, default=uuid4
