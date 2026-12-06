@@ -11,8 +11,8 @@ class Settings:
     environment: str = "dev"
     log_level: str = "INFO"
     database_url: str = (
-        "postgresql+psycopg://autoclinic:autoclinic_local_only@localhost:5432/"
-        "autoclinic"
+        "postgresql+psycopg://autoclinic:autoclinic_local_only"
+        "@127.0.0.1:5433/autoclinic"
     )
     redis_url: str = "redis://localhost:6379/0"
     smtp_host: str = "localhost"
