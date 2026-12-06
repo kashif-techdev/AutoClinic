@@ -1,4 +1,4 @@
-.PHONY: install up down test lint format typecheck api pre-commit
+.PHONY: install up down test lint format typecheck api seed pre-commit
 
 install:
 	python -m pip install -e ".[dev]"
@@ -23,6 +23,9 @@ typecheck:
 
 api:
 	uvicorn app.main:app --app-dir backend --reload
+
+seed:
+	python -m app.db.seed
 
 pre-commit:
 	pre-commit run --all-files

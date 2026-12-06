@@ -1,11 +1,15 @@
 """PostgreSQL integration tests for core migrations and constraints."""
 
+import hashlib
+import hmac
 import os
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from alembic import command
@@ -28,9 +32,11 @@ from app.db.models import (
     Patient,
     Reminder,
     Slot,
+    SlotStatus,
     Specialty,
 )
-from sqlalchemy import create_engine, inspect, make_url, text
+from app.db.seed import seed_database
+from sqlalchemy import create_engine, func, inspect, make_url, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -154,6 +160,30 @@ def create_prerequisites(engine: Engine) -> SeededRecords:
         )
         session.commit()
         return records
+
+
+def table_counts(engine: Engine) -> dict[str, int]:
+    tables = (Clinic, Specialty, Doctor, Slot, Patient, Appointment)
+    with Session(engine) as session:
+        counts = {}
+        for model in tables:
+            count = session.scalar(select(func.count()).select_from(model.__table__))
+            assert count is not None
+            counts[model.__tablename__] = count
+        return counts
+
+
+def run_make_seed(database_url: str, phone_hash_key: str) -> None:
+    environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(
+        [str(ROOT / ".venv" / "bin"), environment.get("PATH", "")]
+    )
+    environment.update(
+        ENV="dev",
+        DATABASE_URL=database_url,
+        PHONE_HASH_KEY=phone_hash_key,
+    )
+    subprocess.run(["make", "seed"], cwd=ROOT, env=environment, check=True)
 
 
 def assert_constraint_rejected(
@@ -387,3 +417,119 @@ def test_session_and_appointment_deletes_apply_retention_rules(
         session.delete(session.get(Appointment, appointment_id))
         session.commit()
         assert session.get(Reminder, reminder_id) is None
+
+
+def test_seed_is_idempotent_and_matches_the_synthetic_dataset(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    database_url = engine.url.render_as_string(hide_password=False)
+    hash_key = "synthetic-test-phone-hash-key"
+    seed_date = date(2026, 12, 7)
+
+    seed_database(database_url, "dev", hash_key, today=seed_date)
+    first_counts = table_counts(engine)
+    seed_database(database_url, "dev", hash_key, today=seed_date)
+    second_counts = table_counts(engine)
+
+    expected_counts = {
+        "clinics": 3,
+        "specialties": 8,
+        "doctors": 15,
+        "slots": 600,
+        "patients": 10,
+        "appointments": 0,
+    }
+    assert first_counts == expected_counts
+    assert second_counts == first_counts
+
+    with Session(engine) as session:
+        phone = "+1-555-0101"
+        patient = session.scalar(
+            select(Patient).where(Patient.full_name == "Synthetic Patient 01")
+        )
+        assert patient is not None
+        assert (
+            patient.phone_hash
+            == hmac.new(hash_key.encode(), phone.encode(), hashlib.sha256).hexdigest()
+        )
+        assert patient.phone_last4 == phone[-4:]
+
+        specialties = session.scalars(select(Specialty)).all()
+        assert len(specialties) == 8
+        assert all(
+            item.name_ur_roman and len(item.keywords) >= 2 for item in specialties
+        )
+        general = next(item for item in specialties if item.name == "General Practice")
+        assert {"general", "aam doctor"} <= set(general.keywords)
+
+        clinic_doctor_counts = session.execute(
+            select(Doctor.clinic_id, func.count()).group_by(Doctor.clinic_id)
+        ).all()
+        assert sorted(count for _, count in clinic_doctor_counts) == [5, 5, 5]
+        assert (
+            session.scalar(select(func.count(func.distinct(Doctor.specialty_id)))) == 8
+        )
+
+        doctor_slot_counts = session.execute(
+            select(Slot.doctor_id, func.count()).group_by(Slot.doctor_id)
+        ).all()
+        assert len(doctor_slot_counts) == 15
+        assert {count for _, count in doctor_slot_counts} == {40}
+
+        duplicates = session.execute(
+            select(Slot.doctor_id, Slot.start_at)
+            .group_by(Slot.doctor_id, Slot.start_at)
+            .having(func.count() > 1)
+        ).all()
+        assert duplicates == []
+
+        scheduled_slots = session.execute(
+            select(Slot.doctor_id, Slot.start_at, Slot.end_at, Clinic.timezone)
+            .join(Doctor, Doctor.id == Slot.doctor_id)
+            .join(Clinic, Clinic.id == Doctor.clinic_id)
+            .order_by(Slot.doctor_id, Slot.start_at)
+        )
+        previous_end: dict[UUID, datetime] = {}
+        for doctor_id, start_at, end_at, timezone_name in scheduled_slots:
+            local_start = start_at.astimezone(ZoneInfo(timezone_name))
+            assert local_start.hour in {9, 10, 14, 15}
+            assert local_start.minute == 0
+            assert local_start.weekday() < 5
+            if doctor_id in previous_end:
+                assert start_at >= previous_end[doctor_id]
+            previous_end[doctor_id] = end_at
+
+        blocked_count = session.scalar(
+            select(func.count())
+            .select_from(Slot.__table__)
+            .where(Slot.status == SlotStatus.BLOCKED)
+        )
+        assert blocked_count is not None and blocked_count > 0
+
+
+def test_make_seed_uses_the_configured_development_database(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    database_url = engine.url.render_as_string(hide_password=False)
+
+    run_make_seed(database_url, "synthetic-test-phone-hash-key")
+
+    assert table_counts(engine) == {
+        "clinics": 3,
+        "specialties": 8,
+        "doctors": 15,
+        "slots": 600,
+        "patients": 10,
+        "appointments": 0,
+    }
+
+
+def test_seed_refuses_non_development_environment() -> None:
+    with pytest.raises(RuntimeError, match="ENV=dev"):
+        seed_database(
+            "postgresql+psycopg://unused:unused@127.0.0.1:65432/unused",
+            "test",
+            "synthetic-test-phone-hash-key",
+        )

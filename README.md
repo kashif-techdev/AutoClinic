@@ -34,6 +34,9 @@ network should use `postgres:5432`. All published Compose services bind to
 Stop the local services with `make down`. This preserves the local database volume.
 After installing dependencies and starting Compose, apply the database schema with
 `alembic upgrade head` from the repository root.
+Run `make seed` to load the idempotent synthetic clinics, doctors, slots, and patients.
+Seeding is restricted to `ENV=dev`; a non-development environment must set
+`PHONE_HASH_KEY` to a private key before application settings load.
 The backend tests include PostgreSQL integration cases and create/drop isolated
 `autoclinic_test_<id>` databases through the local `postgres` maintenance database;
 they never migrate or modify the `autoclinic` development database. Set
