@@ -4,6 +4,26 @@ import pytest
 from app.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def clear_llm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "LLM_PROVIDER_FAST",
+        "LLM_MODEL_FAST",
+        "LLM_PROVIDER_MAIN",
+        "LLM_MODEL_MAIN",
+        "LLM_FALLBACK_PROVIDER",
+        "LLM_FALLBACK_MODEL",
+        "GEMINI_API_KEY",
+        "XAI_API_KEY",
+        "LLM_CACHE",
+        "LLM_CACHE_DIR",
+        "LLM_RATE_LIMIT_RPM",
+        "LLM_MAX_ATTEMPTS",
+        "LLM_FREE_TIER_PROVIDER",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 def test_settings_read_values_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENV", "test")
     monkeypatch.setenv("SMTP_PORT", "2525")
@@ -91,4 +111,69 @@ def test_settings_reject_non_integer_smtp_port(
     monkeypatch.setenv("SMTP_PORT", "not-a-port")
 
     with pytest.raises(ValueError, match="SMTP_PORT must be an integer"):
+        Settings.from_environment()
+
+
+def test_settings_configure_llm_roles_cache_and_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("LLM_PROVIDER_FAST", "gemini")
+    monkeypatch.setenv("LLM_MODEL_FAST", "test-fast-model")
+    monkeypatch.setenv("LLM_PROVIDER_MAIN", "xai")
+    monkeypatch.setenv("LLM_MODEL_MAIN", "test-main-model")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "test-fallback-model")
+    monkeypatch.setenv("XAI_API_KEY", "local-test-key")
+    monkeypatch.setenv("LLM_CACHE", "1")
+    monkeypatch.setenv("LLM_CACHE_DIR", ".test-llm-cache")
+    monkeypatch.setenv("LLM_RATE_LIMIT_RPM", "9")
+    monkeypatch.setenv("LLM_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("LLM_FREE_TIER_PROVIDER", "0")
+
+    settings = Settings.from_environment()
+
+    assert settings.llm_provider_fast == "gemini"
+    assert settings.llm_model_fast == "test-fast-model"
+    assert settings.llm_provider_main == "xai"
+    assert settings.llm_model_main == "test-main-model"
+    assert settings.llm_fallback_provider == "gemini"
+    assert settings.llm_fallback_model == "test-fallback-model"
+    assert settings.xai_api_key == "local-test-key"
+    assert settings.llm_cache_enabled
+    assert str(settings.llm_cache_dir) == ".test-llm-cache"
+    assert settings.llm_rate_limit_rpm == 9
+    assert settings.llm_max_attempts == 2
+
+
+def test_settings_reject_llm_cache_outside_dev_and_eval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "test")
+    monkeypatch.setenv("PHONE_HASH_KEY", "test-phone-hash-key")
+    monkeypatch.delenv("MOCK_OTP", raising=False)
+    monkeypatch.setenv("LLM_CACHE", "1")
+
+    with pytest.raises(ValueError, match="only allowed when ENV is dev or eval"):
+        Settings.from_environment()
+
+
+def test_settings_reject_non_positive_llm_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("LLM_RATE_LIMIT_RPM", "0")
+
+    with pytest.raises(ValueError, match="LLM_RATE_LIMIT_RPM must be at least 1"):
+        Settings.from_environment()
+
+
+def test_settings_reject_incomplete_llm_fallback_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("LLM_FALLBACK_PROVIDER", "xai")
+    monkeypatch.delenv("LLM_FALLBACK_MODEL", raising=False)
+
+    with pytest.raises(ValueError, match="must be set together"):
         Settings.from_environment()

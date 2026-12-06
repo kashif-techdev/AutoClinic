@@ -1,8 +1,14 @@
 """Environment-backed settings for the application."""
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
 DEV_PHONE_HASH_KEY = "autoclinic-dev-only-phone-hash-key"
 DEV_MOCK_OTP = "123456"
@@ -10,6 +16,7 @@ DEFAULT_EMERGENCY_NUMBERS = {
     "pk": "1122",
     "default": "your local emergency number",
 }
+_SUPPORTED_LLM_PROVIDERS = {"gemini", "xai", "fake"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +37,19 @@ class Settings:
     emergency_numbers: dict[str, str] = field(
         default_factory=lambda: DEFAULT_EMERGENCY_NUMBERS.copy()
     )
+    llm_provider_fast: str = "fake"
+    llm_model_fast: str = "fake-scripted"
+    llm_provider_main: str = "fake"
+    llm_model_main: str = "fake-scripted"
+    llm_fallback_provider: str | None = None
+    llm_fallback_model: str | None = None
+    gemini_api_key: str | None = field(default=None, repr=False)
+    xai_api_key: str | None = field(default=None, repr=False)
+    llm_cache_enabled: bool = False
+    llm_cache_dir: Path = Path(".cache/llm")
+    llm_rate_limit_rpm: int = 15
+    llm_max_attempts: int = 3
+    llm_free_tier_provider: bool = False
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -90,6 +110,35 @@ class Settings:
         except ValueError as exc:
             raise ValueError("POSTGRES_PORT must be an integer") from exc
 
+        llm_provider_fast = os.getenv("LLM_PROVIDER_FAST", "fake").casefold()
+        llm_provider_main = os.getenv("LLM_PROVIDER_MAIN", "fake").casefold()
+        llm_fallback_provider = (
+            os.getenv("LLM_FALLBACK_PROVIDER", "").strip().casefold()
+        )
+        llm_fallback_model = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+        configured_providers = [llm_provider_fast, llm_provider_main]
+        if llm_fallback_provider:
+            configured_providers.append(llm_fallback_provider)
+        for provider in configured_providers:
+            if provider not in _SUPPORTED_LLM_PROVIDERS:
+                raise ValueError(f"Unsupported LLM provider: {provider}")
+        if bool(llm_fallback_provider) != bool(llm_fallback_model):
+            raise ValueError(
+                "LLM_FALLBACK_PROVIDER and LLM_FALLBACK_MODEL must be set together"
+            )
+
+        llm_rate_limit_rpm = _positive_int("LLM_RATE_LIMIT_RPM", "15")
+        llm_max_attempts = _positive_int("LLM_MAX_ATTEMPTS", "3")
+        llm_cache_enabled = _environment_bool("LLM_CACHE", "0")
+        if llm_cache_enabled and environment not in {"dev", "eval"}:
+            raise ValueError("LLM_CACHE=1 is only allowed when ENV is dev or eval")
+        llm_free_tier_provider = _environment_bool("LLM_FREE_TIER_PROVIDER", "0")
+        if llm_free_tier_provider and environment != "dev":
+            logging.getLogger(__name__).warning(
+                "A free-tier LLM provider is configured while ENV is not dev; "
+                "verify provider data-use terms and quotas"
+            )
+
         return cls(
             environment=environment,
             log_level=os.getenv("LOG_LEVEL", "INFO"),
@@ -104,7 +153,47 @@ class Settings:
             phone_hash_key=phone_hash_key,
             mock_otp=mock_otp,
             emergency_numbers=emergency_numbers,
+            llm_provider_fast=llm_provider_fast,
+            llm_model_fast=_required_nonempty("LLM_MODEL_FAST", "fake-scripted"),
+            llm_provider_main=llm_provider_main,
+            llm_model_main=_required_nonempty("LLM_MODEL_MAIN", "fake-scripted"),
+            llm_fallback_provider=llm_fallback_provider or None,
+            llm_fallback_model=llm_fallback_model or None,
+            gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
+            xai_api_key=os.getenv("XAI_API_KEY") or None,
+            llm_cache_enabled=llm_cache_enabled,
+            llm_cache_dir=Path(os.getenv("LLM_CACHE_DIR", ".cache/llm")),
+            llm_rate_limit_rpm=llm_rate_limit_rpm,
+            llm_max_attempts=llm_max_attempts,
+            llm_free_tier_provider=llm_free_tier_provider,
         )
+
+
+def _positive_int(name: str, default: str) -> int:
+    value = os.getenv(name, default)
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer") from exc
+    if parsed < 1:
+        raise ValueError(f"{name} must be at least 1")
+    return parsed
+
+
+def _environment_bool(name: str, default: str) -> bool:
+    value = os.getenv(name, default).casefold()
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"{name} must be a boolean value")
+
+
+def _required_nonempty(name: str, default: str) -> str:
+    value = os.getenv(name, default).strip()
+    if not value:
+        raise ValueError(f"{name} must not be empty")
+    return value
 
 
 settings = Settings.from_environment()

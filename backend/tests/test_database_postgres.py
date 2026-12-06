@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -38,6 +39,8 @@ from app.db.models import (
     Specialty,
 )
 from app.db.seed import seed_database
+from app.llm.base import LLMResponse
+from app.llm.usage import TokenPrice, UsageRecorder
 from app.safety.emergency import (
     ClassifierVerdict,
     EmergencyDetector,
@@ -1033,3 +1036,53 @@ def test_identity_verification_and_concurrent_attempt_lockout(
         assert conversation.patient_id == patient_id
         assert conversation.verification_attempts == 0
         assert conversation.verification_locked_until is None
+
+
+def test_llm_usage_records_metrics_without_prompt_or_response_content(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    recorder = UsageRecorder(
+        sessionmaker(bind=engine),
+        prices={
+            ("gemini", "test-model"): TokenPrice(
+                input_usd_per_million=Decimal("2"),
+                output_usd_per_million=Decimal("4"),
+            )
+        },
+    )
+    recorder.record_success(
+        LLMResponse(
+            provider="gemini",
+            model="test-model",
+            text="synthetic response that must not be stored",
+            input_tokens=100,
+            output_tokens=50,
+            latency_ms=27,
+        ),
+        role="main",
+        session_id=None,
+    )
+    recorder.record_failure(
+        provider="gemini",
+        model="test-model",
+        role="fast",
+        session_id=None,
+        latency_ms=13,
+        error_code="daily_quota_exceeded",
+    )
+
+    with Session(engine) as session:
+        records = session.scalars(
+            select(LLMCall).order_by(LLMCall.created_at, LLMCall.role)
+        ).all()
+
+    success = next(record for record in records if record.error_code is None)
+    failure = next(record for record in records if record.error_code is not None)
+    assert success.input_tokens == 100
+    assert success.output_tokens == 50
+    assert success.latency_ms == 27
+    assert success.est_cost_usd == Decimal("0.0004")
+    assert not hasattr(success, "text")
+    assert failure.error_code == "daily_quota_exceeded"
+    assert failure.est_cost_usd is None
