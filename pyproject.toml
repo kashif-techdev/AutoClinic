@@ -9,6 +9,7 @@ description = "An administrative appointment agent for clinics and service busin
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "alembic==1.15.2",
   "fastapi==0.165.0",
   "psycopg[binary]==3.2.6",
   "sqlalchemy==2.0.40",
