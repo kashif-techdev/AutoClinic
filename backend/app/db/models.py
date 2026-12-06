@@ -227,6 +227,10 @@ class ConversationSession(Base):
     __table_args__ = (
         Index("ix_sessions_patient_id_created_at", "patient_id", "created_at"),
         Index("ix_sessions_expires_at", "expires_at"),
+        CheckConstraint(
+            "verification_attempts >= 0",
+            name="ck_sessions_verification_attempts_nonnegative",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -238,6 +242,15 @@ class ConversationSession(Base):
     language: Mapped[str] = mapped_column(String(16), nullable=False)
     verified: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    emergency_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    verification_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    verification_locked_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True)
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

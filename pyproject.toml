@@ -30,6 +30,9 @@ dev = [
 where = ["backend"]
 include = ["app*"]
 
+[tool.setuptools.package-data]
+"app.safety.data" = ["*.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
 addopts = "-ra"

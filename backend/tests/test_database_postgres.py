@@ -38,6 +38,20 @@ from app.db.models import (
     Specialty,
 )
 from app.db.seed import seed_database
+from app.safety.emergency import (
+    ClassifierVerdict,
+    EmergencyDetector,
+    EmergencySafetyService,
+)
+from app.safety.identity import (
+    IdentityVerificationService,
+    VerificationStatus,
+)
+from app.safety.pii import hash_phone
+from app.safety.scope_guard import (
+    OutputClassifierVerdict,
+    ScopeGuard,
+)
 from app.services.scheduling import (
     AppointmentStateError,
     CancellationResult,
@@ -458,10 +472,7 @@ def test_seed_is_idempotent_and_matches_the_synthetic_dataset(
             select(Patient).where(Patient.full_name == "Synthetic Patient 01")
         )
         assert patient is not None
-        assert (
-            patient.phone_hash
-            == hmac.new(hash_key.encode(), phone.encode(), hashlib.sha256).hexdigest()
-        )
+        assert patient.phone_hash == hash_phone(phone, hash_key)
         assert patient.phone_last4 == phone[-4:]
 
         specialties = session.scalars(select(Specialty)).all()
@@ -778,3 +789,247 @@ def test_concurrent_bookings_for_one_slot_have_exactly_one_winner(
             )
         )
         assert confirmed_count == 1
+
+
+class FixedEmergencyClassifier:
+    def __init__(self, verdict: ClassifierVerdict) -> None:
+        self.verdict = verdict
+
+    def classify(self, message: str) -> ClassifierVerdict:
+        return self.verdict
+
+
+class ScriptedOutputClassifier:
+    def __init__(self, verdicts: list[OutputClassifierVerdict]) -> None:
+        self.verdicts = verdicts
+        self.inputs: list[str] = []
+
+    def classify_output(self, text: str) -> OutputClassifierVerdict:
+        self.inputs.append(text)
+        return self.verdicts.pop(0)
+
+
+def test_emergency_state_blocks_booking_until_safety_acknowledgement(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    now = datetime.now(UTC)
+    conversation_id = create_scheduling_session(engine, now + timedelta(days=1))
+    sessions = sessionmaker(bind=engine)
+    detector = EmergencyDetector(
+        FixedEmergencyClassifier(ClassifierVerdict(False, 0.99, "not urgent"))
+    )
+    safety = EmergencySafetyService(sessions, detector, {"pk": "1122"})
+
+    emergency = safety.evaluate_message(
+        conversation_id,
+        "Seene mein dard ho raha hai.",
+        "roman_ur",
+        "ur-PK",
+    )
+    blocked = safety.evaluate_message(
+        conversation_id,
+        "Please help me book an appointment.",
+        "en",
+        "pk",
+    )
+    acknowledged = safety.evaluate_message(
+        conversation_id,
+        "I am safe now.",
+        "en",
+        "pk",
+    )
+
+    assert emergency.emergency_detected
+    assert not emergency.continue_booking
+    assert emergency.handoff_id is not None
+    assert "1122" in (emergency.response or "")
+    assert not blocked.continue_booking
+    assert blocked.handoff_id == emergency.handoff_id
+    assert acknowledged.continue_booking and acknowledged.acknowledged_safe
+    with Session(engine) as session:
+        conversation = session.get(ConversationSession, conversation_id)
+        handoffs = session.scalars(
+            select(Handoff).where(
+                Handoff.session_id == conversation_id,
+                Handoff.reason == HandoffReason.EMERGENCY,
+            )
+        ).all()
+        assert conversation is not None and not conversation.emergency_active
+        assert len(handoffs) == 1
+        assert "Seene mein dard" not in handoffs[0].summary_masked
+
+
+def test_scope_guard_handoffs_clinical_input_and_audits_unsafe_output(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    conversation_id = create_scheduling_session(
+        engine, datetime.now(UTC) + timedelta(days=1)
+    )
+    sessions = sessionmaker(bind=engine)
+    classifier = ScriptedOutputClassifier(
+        [
+            OutputClassifierVerdict(False, 0.99, "safe"),
+            OutputClassifierVerdict(False, 0.4, "uncertain"),
+        ]
+    )
+    guard = ScopeGuard(sessions, classifier)
+
+    input_result = guard.handle_input(
+        conversation_id,
+        "I have a fever and need to know what it means.",
+        "en",
+    )
+    unsafe = guard.guard_output(
+        "You have diabetes; take 500 mg of medication.",
+        conversation_id,
+        "en",
+    )
+    safe = guard.guard_output(
+        "Your appointment is at 9. Call +1 (555) 010-1234 if needed.",
+        conversation_id,
+        "en",
+    )
+    uncertain = guard.guard_output(
+        "That sounds concerning.",
+        conversation_id,
+        "en",
+    )
+
+    assert not input_result.allowed
+    assert input_result.handoff_id is not None
+    assert "can't advise" in (input_result.response or "")
+    assert unsafe.replaced and "diagnosis" in (unsafe.text or "")
+    assert not safe.replaced
+    assert "+1 (555) 010-1234" not in classifier.inputs[0]
+    assert "<PHONE>" in classifier.inputs[0]
+    assert uncertain.replaced
+    with Session(engine) as session:
+        handoff = session.get(Handoff, input_result.handoff_id)
+        audit_logs = session.scalars(
+            select(AuditLog).where(
+                AuditLog.session_id == conversation_id,
+                AuditLog.action == "scope_violation",
+            )
+        ).all()
+        assert handoff is not None
+        assert "fever" not in handoff.summary_masked
+        assert len(audit_logs) == 2
+        assert all(
+            "You have diabetes" not in str(log.metadata_json_masked)
+            for log in audit_logs
+        )
+
+
+def test_identity_verification_and_concurrent_attempt_lockout(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    now = datetime.now(UTC)
+    key = "synthetic-identity-test-key"
+    phone = "+1-555-0123"
+    dob = date(1990, 5, 6)
+    patient = Patient(
+        full_name="Synthetic Identity Patient",
+        phone_hash=hash_phone(phone, key),
+        phone_last4="0123",
+        dob=dob,
+    )
+    with Session(engine) as session:
+        session.add(patient)
+        session.flush()
+        patient_id = patient.id
+        session_id = create_scheduling_session(engine, now + timedelta(days=1))
+        session.commit()
+
+    sessions = sessionmaker(bind=engine)
+    verifier = IdentityVerificationService(
+        sessions,
+        environment="dev",
+        phone_hash_key=key,
+        mock_otp="123456",
+    )
+    assert verifier.demo_otp == "123456"
+
+    barrier = Barrier(6)
+
+    def invalid_attempt(_: int):
+        barrier.wait(timeout=10)
+        return verifier.verify(
+            session_id,
+            phone,
+            dob,
+            "000000",
+            now=now,
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        results = list(executor.map(invalid_attempt, range(6)))
+
+    assert sum(result.status == VerificationStatus.INVALID for result in results) == 4
+    assert sum(result.status == VerificationStatus.LOCKED for result in results) == 2
+    locked_until = next(
+        result.locked_until
+        for result in results
+        if result.status == VerificationStatus.LOCKED
+    )
+    assert locked_until == now + timedelta(minutes=15)
+    still_locked = verifier.verify(
+        session_id, phone, dob, "123456", now=now + timedelta(minutes=1)
+    )
+    assert still_locked.status == VerificationStatus.LOCKED
+
+    verified = verifier.verify(
+        session_id,
+        "+1 (555) 0123",
+        dob,
+        "123456",
+        now=locked_until,
+    )
+    assert verified.status == VerificationStatus.VERIFIED
+    assert verified.patient_id == patient_id
+
+    legacy_phone = "+1-555-0456"
+    legacy_patient = Patient(
+        full_name="Synthetic Legacy Hash Patient",
+        phone_hash=hmac.new(
+            key.encode(), legacy_phone.encode(), hashlib.sha256
+        ).hexdigest(),
+        phone_last4="0456",
+        dob=date(1992, 7, 8),
+    )
+    with Session(engine) as session:
+        session.add(legacy_patient)
+        session.flush()
+        legacy_patient_id = legacy_patient.id
+        session.commit()
+    legacy_session_id = create_scheduling_session(engine, now + timedelta(days=1))
+    legacy_verified = verifier.verify(
+        legacy_session_id,
+        legacy_phone,
+        date(1992, 7, 8),
+        "123456",
+        now=now,
+    )
+    assert legacy_verified.status == VerificationStatus.VERIFIED
+    assert legacy_verified.patient_id == legacy_patient_id
+
+    malformed_session_id = create_scheduling_session(engine, now + timedelta(days=1))
+    malformed_result = verifier.verify(
+        malformed_session_id,
+        "bad",
+        dob,
+        "000000",
+        now=now,
+    )
+    assert malformed_result.status == VerificationStatus.INVALID
+    assert malformed_result.attempts_remaining == 4
+
+    with Session(engine) as session:
+        conversation = session.get(ConversationSession, session_id)
+        assert conversation is not None
+        assert conversation.verified
+        assert conversation.patient_id == patient_id
+        assert conversation.verification_attempts == 0
+        assert conversation.verification_locked_until is None

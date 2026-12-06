@@ -37,6 +37,9 @@ After installing dependencies and starting Compose, apply the database schema wi
 Run `make seed` to load the idempotent synthetic clinics, doctors, slots, and patients.
 Seeding is restricted to `ENV=dev`; a non-development environment must set
 `PHONE_HASH_KEY` to a private key before application settings load.
+The development identity-verification demo code is `123456`; it is unavailable
+outside `ENV=dev`. Emergency numbers are configurable with
+`EMERGENCY_NUMBERS_JSON` (for example, `{"pk":"1122"}`).
 The backend tests include PostgreSQL integration cases and create/drop isolated
 `autoclinic_test_<id>` databases through the local `postgres` maintenance database;
 they never migrate or modify the `autoclinic` development database. Set
