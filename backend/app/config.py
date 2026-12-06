@@ -27,13 +27,19 @@ class Settings:
         except ValueError as exc:
             raise ValueError("SMTP_PORT must be an integer") from exc
 
+        postgres_port = os.getenv("POSTGRES_PORT", "5433")
+        try:
+            parsed_postgres_port = int(postgres_port)
+        except ValueError as exc:
+            raise ValueError("POSTGRES_PORT must be an integer") from exc
+
         return cls(
             environment=os.getenv("ENV", "dev"),
             log_level=os.getenv("LOG_LEVEL", "INFO"),
-            database_url=os.getenv(
-                "DATABASE_URL",
+            database_url=os.getenv("DATABASE_URL")
+            or (
                 "postgresql+psycopg://autoclinic:autoclinic_local_only"
-                "@localhost:5432/autoclinic",
+                f"@localhost:{parsed_postgres_port}/autoclinic"
             ),
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             smtp_host=os.getenv("SMTP_HOST", "localhost"),
