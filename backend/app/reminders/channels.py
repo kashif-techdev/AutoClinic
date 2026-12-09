@@ -36,12 +36,7 @@ class ConsoleChannel:
 
     def send(self, notification: Notification, *, idempotency_key: str) -> None:
         """Log an appointment notification without patient contact data."""
-        logger.info(
-            "Notification %s: %s\n%s",
-            idempotency_key,
-            notification.subject,
-            notification.body,
-        )
+        logger.info("Console notification delivered")
 
 
 class EmailChannel:

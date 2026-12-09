@@ -109,6 +109,23 @@ def test_gemini_adapter_maps_messages_tools_schema_and_usage() -> None:
     http_client.close()
 
 
+def test_gemini_daily_quota_error_names_provider() -> None:
+    http_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                429,
+                json={"error": {"message": "daily quota exceeded for this model"}},
+            )
+        )
+    )
+    client = GeminiClient("verified-model", "test-key", http_client=http_client)
+
+    with pytest.raises(ProviderError, match="Gemini daily quota"):
+        client.chat(_MESSAGES)
+
+    http_client.close()
+
+
 def test_xai_adapter_uses_responses_api_without_server_storage() -> None:
     received: dict[str, object] = {}
 
@@ -261,7 +278,7 @@ def test_service_retries_per_minute_limit_but_not_daily_quota() -> None:
         retry_policy=RetryPolicy(max_attempts=3),
         sleep_fn=lambda _delay: pytest.fail("daily quota must not be retried"),
     )
-    with pytest.raises(ProviderError, match="daily quota"):
+    with pytest.raises(ProviderError, match="xAI daily quota"):
         service.chat(_MESSAGES)
     assert calls == 1
 

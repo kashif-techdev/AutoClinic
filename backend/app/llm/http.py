@@ -11,6 +11,7 @@ def request_json(
     client: httpx.Client,
     url: str,
     *,
+    provider_name: str,
     headers: Mapping[str, str],
     body: Mapping[str, object],
     params: Mapping[str, str] | None = None,
@@ -38,8 +39,7 @@ def request_json(
 
     if response.is_error:
         if response.status_code == 429 and _is_daily_quota(response.text):
-            provider = "Gemini" if "generativelanguage.googleapis.com" in url else "xAI"
-            raise DailyQuotaExceeded(provider)
+            raise DailyQuotaExceeded(provider_name)
         retryable = response.status_code == 429 or response.status_code >= 500
         code = f"http_{response.status_code}"
         raise ProviderError(

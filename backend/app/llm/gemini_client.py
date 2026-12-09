@@ -63,6 +63,7 @@ class GeminiClient:
         payload = request_json(
             self._client,
             f"{_ENDPOINT}/{self.model}:generateContent",
+            provider_name="Gemini",
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": self._api_key,

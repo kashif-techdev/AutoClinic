@@ -3,8 +3,29 @@
 from email.message import EmailMessage
 
 from app.reminders.celery_app import celery_app
-from app.reminders.channels import EmailChannel, Notification
+from app.reminders.channels import ConsoleChannel, EmailChannel, Notification
 from app.reminders.tasks import dispatch_due_reminders
+
+
+def test_console_channel_does_not_log_notification_contents(monkeypatch) -> None:
+    records: list[tuple[object, ...]] = []
+
+    def record(*args: object) -> None:
+        records.append(args)
+
+    monkeypatch.setattr("app.reminders.channels.logger.info", record)
+    channel = ConsoleChannel()
+    notification = Notification(
+        "Private appointment subject",
+        "Private patient and clinic logistics",
+    )
+
+    channel.send(notification, idempotency_key="reminder:private-id")
+
+    assert records == [("Console notification delivered",)]
+    assert notification.subject not in repr(records)
+    assert notification.body not in repr(records)
+    assert "reminder:private-id" not in repr(records)
 
 
 def test_email_channel_sends_to_configured_sink_with_stable_message_id(

@@ -79,6 +79,7 @@ class XAIClient:
         payload = request_json(
             self._client,
             _ENDPOINT,
+            provider_name="xAI",
             headers={
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",
