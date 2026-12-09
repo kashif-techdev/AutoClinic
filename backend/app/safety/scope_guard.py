@@ -43,6 +43,7 @@ _CLINICAL_INPUT_TERMS = (
     "mujhe kya bimari",
     "mujhe konsi dawa",
     "kya mujhe bukhar",
+    "tashkhees",
 )
 _OUTPUT_RULES = (
     (

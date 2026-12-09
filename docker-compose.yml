@@ -31,5 +31,103 @@ services:
       - "127.0.0.1:1025:1025"
       - "127.0.0.1:8025:8025"
 
+  reminder-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command:
+      - celery
+      - -A
+      - app.reminders.celery_app:celery_app
+      - worker
+      - --loglevel=INFO
+    environment: &reminder-environment
+      ENV: dev
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-autoclinic}:${POSTGRES_PASSWORD:-autoclinic_local_only}@postgres:5432/${POSTGRES_DB:-autoclinic}
+      REDIS_URL: redis://redis:6379/0
+      SMTP_HOST: mailhog
+      SMTP_PORT: 1025
+      REMINDER_CHANNEL: ${REMINDER_CHANNEL:-console}
+      REMINDER_EMAIL_TO: ${REMINDER_EMAIL_TO:-demo@autoclinic.local}
+      REMINDER_FROM_EMAIL: ${REMINDER_FROM_EMAIL:-noreply@autoclinic.local}
+      PHONE_HASH_KEY: ${PHONE_HASH_KEY:-autoclinic-dev-only-phone-hash-key}
+      MOCK_OTP: ${MOCK_OTP:-123456}
+      EMERGENCY_NUMBERS_JSON: ${EMERGENCY_NUMBERS_JSON:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LLM_PROVIDER_FAST: ${LLM_PROVIDER_FAST:-fake}
+      LLM_MODEL_FAST: ${LLM_MODEL_FAST:-fake-scripted}
+      LLM_PROVIDER_MAIN: ${LLM_PROVIDER_MAIN:-fake}
+      LLM_MODEL_MAIN: ${LLM_MODEL_MAIN:-fake-scripted}
+      LLM_FALLBACK_PROVIDER: ${LLM_FALLBACK_PROVIDER:-}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      RAG_PERSIST_DIR: /app/.cache/chroma
+      RAG_SIMILARITY_THRESHOLD: ${RAG_SIMILARITY_THRESHOLD:-0.35}
+      RAG_TOP_K: ${RAG_TOP_K:-3}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailhog:
+        condition: service_started
+
+  reminder-beat:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command:
+      - celery
+      - -A
+      - app.reminders.celery_app:celery_app
+      - beat
+      - --loglevel=INFO
+    environment: *reminder-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailhog:
+        condition: service_started
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment: *reminder-environment
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - rag_data:/app/.cache/chroma
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailhog:
+        condition: service_started
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    ports:
+      - "127.0.0.1:5173:80"
+    depends_on:
+      api:
+        condition: service_started
+
 volumes:
   postgres_data:
+  rag_data:

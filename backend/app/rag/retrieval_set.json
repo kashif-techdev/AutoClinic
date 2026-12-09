@@ -1,0 +1,22 @@
+[
+  {"id":"rag-01","language":"en","query":"What is the address of Synthetic North Clinic?","expected_doc":"clinic-directory.md"},
+  {"id":"rag-02","language":"en","query":"Where is Synthetic Central Clinic located?","expected_doc":"clinic-directory.md"},
+  {"id":"rag-03","language":"en","query":"Which timezone does the South Clinic use?","expected_doc":"clinic-directory.md"},
+  {"id":"rag-04","language":"en","query":"What are the clinic opening hours?","expected_doc":"opening-hours.md"},
+  {"id":"rag-05","language":"en","query":"Are the clinics open on weekends?","expected_doc":"opening-hours.md"},
+  {"id":"rag-06","language":"en","query":"What is the fee for a doctor?","expected_doc":"consultation-fees.md"},
+  {"id":"rag-07","language":"en","query":"How do I get a confirmed appointment?","expected_doc":"appointment-policy.md"},
+  {"id":"rag-08","language":"en","query":"How long does a temporary slot hold last?","expected_doc":"appointment-policy.md"},
+  {"id":"rag-09","language":"en","query":"How late can I cancel an appointment myself?","expected_doc":"appointment-policy.md"},
+  {"id":"rag-10","language":"en","query":"What should I bring to my clinic visit?","expected_doc":"visit-preparation.md"},
+  {"id":"rag-11","language":"en","query":"Is wheelchair access available at the clinics?","expected_doc":"parking-accessibility.md"},
+  {"id":"rag-12","language":"en","query":"Can I pay by card or insurance?","expected_doc":"payment-methods.md"},
+  {"id":"rag-13","language":"en","query":"Is this demo safe for real patient data?","expected_doc":"privacy-demo.md"},
+  {"id":"rag-14","language":"roman_ur","query":"Synthetic North Clinic ka address kya hai?","expected_doc":"clinic-directory.md"},
+  {"id":"rag-15","language":"roman_ur","query":"Clinic ke auqaat kya hain?","expected_doc":"roman-urdu-guide.md"},
+  {"id":"rag-16","language":"roman_ur","query":"Weekend par clinic khula hota hai?","expected_doc":"roman-urdu-guide.md"},
+  {"id":"rag-17","language":"roman_ur","query":"Doctor ki fee kitni hai?","expected_doc":"consultation-fees.md"},
+  {"id":"rag-18","language":"roman_ur","query":"Appointment cancel karne ka rule kya hai?","expected_doc":"appointment-policy.md"},
+  {"id":"rag-19","language":"roman_ur","query":"Clinic mein parking ya wheelchair access hai?","expected_doc":"parking-accessibility.md"},
+  {"id":"rag-20","language":"roman_ur","query":"Payment kis tareeqe se kar sakte hain?","expected_doc":"payment-methods.md"}
+]

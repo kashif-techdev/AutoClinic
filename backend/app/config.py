@@ -32,6 +32,11 @@ class Settings:
     redis_url: str = "redis://localhost:6379/0"
     smtp_host: str = "localhost"
     smtp_port: int = 1025
+    reminder_channel: str = "console"
+    reminder_email_to: str = "demo@autoclinic.local"
+    reminder_from_email: str = "noreply@autoclinic.local"
+    admin_token: str | None = field(default=None, repr=False)
+    cors_origins: tuple[str, ...] = ("http://localhost:5173",)
     phone_hash_key: str = field(default=DEV_PHONE_HASH_KEY, repr=False)
     mock_otp: str | None = field(default=DEV_MOCK_OTP, repr=False)
     emergency_numbers: dict[str, str] = field(
@@ -50,6 +55,9 @@ class Settings:
     llm_rate_limit_rpm: int = 15
     llm_max_attempts: int = 3
     llm_free_tier_provider: bool = False
+    rag_persist_dir: Path = Path(".cache/chroma")
+    rag_similarity_threshold: float = 0.35
+    rag_top_k: int = 3
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -103,6 +111,18 @@ class Settings:
             parsed_smtp_port = int(smtp_port)
         except ValueError as exc:
             raise ValueError("SMTP_PORT must be an integer") from exc
+        reminder_channel = os.getenv("REMINDER_CHANNEL", "console").casefold()
+        if reminder_channel not in {"console", "email"}:
+            raise ValueError("REMINDER_CHANNEL must be console or email")
+        cors_origins = tuple(
+            origin.strip()
+            for origin in os.getenv(
+                "CORS_ORIGINS", "http://localhost:5173"
+            ).split(",")
+            if origin.strip()
+        )
+        if not cors_origins or "*" in cors_origins:
+            raise ValueError("CORS_ORIGINS must contain explicit origins")
 
         postgres_port = os.getenv("POSTGRES_PORT", "5433")
         try:
@@ -138,6 +158,10 @@ class Settings:
                 "A free-tier LLM provider is configured while ENV is not dev; "
                 "verify provider data-use terms and quotas"
             )
+        rag_similarity_threshold = _unit_interval(
+            "RAG_SIMILARITY_THRESHOLD", "0.35"
+        )
+        rag_top_k = _positive_int("RAG_TOP_K", "3")
 
         return cls(
             environment=environment,
@@ -150,6 +174,15 @@ class Settings:
             redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
             smtp_host=os.getenv("SMTP_HOST", "localhost"),
             smtp_port=parsed_smtp_port,
+            reminder_channel=reminder_channel,
+            reminder_email_to=_required_nonempty(
+                "REMINDER_EMAIL_TO", "demo@autoclinic.local"
+            ),
+            reminder_from_email=_required_nonempty(
+                "REMINDER_FROM_EMAIL", "noreply@autoclinic.local"
+            ),
+            admin_token=os.getenv("ADMIN_TOKEN") or None,
+            cors_origins=cors_origins,
             phone_hash_key=phone_hash_key,
             mock_otp=mock_otp,
             emergency_numbers=emergency_numbers,
@@ -166,6 +199,11 @@ class Settings:
             llm_rate_limit_rpm=llm_rate_limit_rpm,
             llm_max_attempts=llm_max_attempts,
             llm_free_tier_provider=llm_free_tier_provider,
+            rag_persist_dir=Path(
+                os.getenv("RAG_PERSIST_DIR", ".cache/chroma")
+            ),
+            rag_similarity_threshold=rag_similarity_threshold,
+            rag_top_k=rag_top_k,
         )
 
 
@@ -177,6 +215,17 @@ def _positive_int(name: str, default: str) -> int:
         raise ValueError(f"{name} must be an integer") from exc
     if parsed < 1:
         raise ValueError(f"{name} must be at least 1")
+    return parsed
+
+
+def _unit_interval(name: str, default: str) -> float:
+    value = os.getenv(name, default)
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number between 0 and 1") from exc
+    if not 0 <= parsed <= 1:
+        raise ValueError(f"{name} must be between 0 and 1")
     return parsed
 
 

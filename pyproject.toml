@@ -10,8 +10,13 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "alembic==1.15.2",
+  # Celery worker/beat plus its Redis broker transport.
+  "celery[redis]==5.5.3",
+  "chromadb==1.5.9",
   "fastapi==0.165.0",
   "httpx==0.28.1",
+  "langgraph==1.2.25",
+  "numpy==2.3.5",
   "psycopg[binary]==3.2.6",
   "python-dotenv==1.1.0",
   "sqlalchemy==2.0.40",
@@ -26,6 +31,11 @@ dev = [
   "pytest-asyncio==0.25.3",
   "ruff==0.11.2",
 ]
+# Keep local embedding on CPU without pulling CUDA runtime wheels from PyPI.
+rag = [
+  "sentence-transformers==6.3.0",
+  "torch==2.15.0+cpu",
+]
 
 [tool.setuptools.packages.find]
 where = ["backend"]
@@ -34,6 +44,8 @@ include = ["app*"]
 [tool.setuptools.package-data]
 "app.safety.data" = ["*.json"]
 "app.llm" = ["pricing.yaml"]
+"app.agent" = ["prompts/*.md"]
+"app.rag" = ["kb/*.md", "retrieval_set.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
@@ -53,3 +65,7 @@ python_version = "3.11"
 strict = true
 mypy_path = "backend"
 packages = ["app"]
+
+[[tool.mypy.overrides]]
+module = ["celery", "celery.*"]
+ignore_missing_imports = true

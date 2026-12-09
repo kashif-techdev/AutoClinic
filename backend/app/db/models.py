@@ -327,6 +327,11 @@ class Reminder(Base):
 
     __tablename__ = "reminders"
     __table_args__ = (
+        UniqueConstraint(
+            "appointment_id",
+            "send_at",
+            name="uq_reminders_appointment_send_at",
+        ),
         Index("ix_reminders_appointment_id", "appointment_id"),
         Index("ix_reminders_status_send_at", "status", "send_at"),
     )

@@ -31,9 +31,11 @@ def test_emergency_rules_cover_english_and_roman_urdu_before_classifier() -> Non
 
     english = detector.detect("The person has severe chest pain.")
     roman_urdu = detector.detect("Mujhe saans nahi aa rahi.")
+    allergy = detector.detect("The person's throat is swelling from an allergy.")
 
     assert english.is_emergency and english.source == "rules"
     assert roman_urdu.is_emergency and roman_urdu.source == "rules"
+    assert allergy.is_emergency and allergy.source == "rules"
     assert fake.inputs == []
 
 
@@ -90,6 +92,7 @@ def test_emergency_guidance_uses_configured_locale_number() -> None:
 def test_clinical_input_detection_does_not_block_specialty_search() -> None:
     assert is_clinical_question("I have a fever and need advice.")
     assert is_clinical_question("Mujhe bukhar aur dard hai.")
+    assert is_clinical_question("Meri bimari ki tashkhees karein.")
     assert not is_clinical_question("I need a skin doctor.")
     assert not is_clinical_question("Can you find a pediatrician?")
 

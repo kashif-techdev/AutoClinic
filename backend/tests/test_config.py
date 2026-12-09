@@ -20,6 +20,14 @@ def clear_llm_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         "LLM_RATE_LIMIT_RPM",
         "LLM_MAX_ATTEMPTS",
         "LLM_FREE_TIER_PROVIDER",
+        "RAG_PERSIST_DIR",
+        "RAG_SIMILARITY_THRESHOLD",
+        "RAG_TOP_K",
+        "REMINDER_CHANNEL",
+        "REMINDER_EMAIL_TO",
+        "REMINDER_FROM_EMAIL",
+        "ADMIN_TOKEN",
+        "CORS_ORIGINS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -176,4 +184,75 @@ def test_settings_reject_incomplete_llm_fallback_configuration(
     monkeypatch.delenv("LLM_FALLBACK_MODEL", raising=False)
 
     with pytest.raises(ValueError, match="must be set together"):
+        Settings.from_environment()
+
+
+def test_settings_configure_rag_storage_and_retrieval_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("RAG_PERSIST_DIR", ".test-rag")
+    monkeypatch.setenv("RAG_SIMILARITY_THRESHOLD", "0.42")
+    monkeypatch.setenv("RAG_TOP_K", "5")
+
+    settings = Settings.from_environment()
+
+    assert str(settings.rag_persist_dir) == ".test-rag"
+    assert settings.rag_similarity_threshold == 0.42
+    assert settings.rag_top_k == 5
+
+
+def test_settings_reject_out_of_range_rag_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("RAG_SIMILARITY_THRESHOLD", "1.1")
+
+    with pytest.raises(ValueError, match="RAG_SIMILARITY_THRESHOLD"):
+        Settings.from_environment()
+
+
+def test_settings_configure_reminder_delivery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("REMINDER_CHANNEL", "EMAIL")
+    monkeypatch.setenv("REMINDER_EMAIL_TO", "synthetic@example.test")
+    monkeypatch.setenv("REMINDER_FROM_EMAIL", "autoclinic@example.test")
+
+    settings = Settings.from_environment()
+
+    assert settings.reminder_channel == "email"
+    assert settings.reminder_email_to == "synthetic@example.test"
+    assert settings.reminder_from_email == "autoclinic@example.test"
+
+
+def test_settings_reject_unknown_reminder_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("REMINDER_CHANNEL", "whatsapp")
+
+    with pytest.raises(ValueError, match="REMINDER_CHANNEL must be console or email"):
+        Settings.from_environment()
+
+
+def test_settings_configure_admin_token_and_cors_origins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("ADMIN_TOKEN", "local-admin-token")
+    monkeypatch.setenv("CORS_ORIGINS", "http://localhost:5173,https://demo.test")
+
+    settings = Settings.from_environment()
+
+    assert settings.admin_token == "local-admin-token"
+    assert settings.cors_origins == ("http://localhost:5173", "https://demo.test")
+
+
+def test_settings_reject_wildcard_cors_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENV", "dev")
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+
+    with pytest.raises(ValueError, match="CORS_ORIGINS must contain explicit origins"):
         Settings.from_environment()

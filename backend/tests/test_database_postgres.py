@@ -4,9 +4,9 @@ import hashlib
 import hmac
 import os
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +19,9 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
+from app.agent.graph import AgentTurn, ConversationAgent
+from app.agent.tools import ClinicInfoRetriever, ToolRegistry
+from app.api.runtime import ApiRuntime
 from app.config import settings
 from app.db.models import (
     Appointment,
@@ -39,8 +42,12 @@ from app.db.models import (
     Specialty,
 )
 from app.db.seed import seed_database
-from app.llm.base import LLMResponse
+from app.llm.base import LLMResponse, ToolCall
+from app.llm.service import LLMService
 from app.llm.usage import TokenPrice, UsageRecorder
+from app.main import create_app
+from app.reminders.channels import Notification
+from app.reminders.service import NotificationDeliveryError, ReminderService
 from app.safety.emergency import (
     ClassifierVerdict,
     EmergencyDetector,
@@ -62,6 +69,7 @@ from app.services.scheduling import (
     SchedulingService,
     SlotUnavailableError,
 )
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, inspect, make_url, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -549,6 +557,32 @@ def test_make_seed_uses_the_configured_development_database(
     }
 
 
+def test_make_seed_refuses_non_dev_before_running_migrations() -> None:
+    environment = os.environ.copy()
+    environment["PATH"] = os.pathsep.join(
+        [str(ROOT / ".venv" / "bin"), environment.get("PATH", "")]
+    )
+    environment.update(
+        ENV="prod",
+        DATABASE_URL=("postgresql+psycopg://unused:unused@127.0.0.1:65432/unused"),
+        PHONE_HASH_KEY="synthetic-test-phone-hash-key",
+        MOCK_OTP="",
+    )
+
+    result = subprocess.run(
+        ["make", "seed"],
+        cwd=ROOT,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode != 0
+    assert "make seed requires ENV=dev" in result.stderr
+    assert "alembic upgrade head" not in result.stdout
+
+
 def test_seed_refuses_non_development_environment() -> None:
     with pytest.raises(RuntimeError, match="ENV=dev"):
         seed_database(
@@ -564,6 +598,185 @@ def create_scheduling_session(engine: Engine, expires_at: datetime) -> UUID:
         session.add(conversation)
         session.commit()
         return conversation.id
+
+
+class AllowAllRateLimiter:
+    def consume(self, scope: str, client_id: str, limit: int, window: int) -> bool:
+        return True
+
+
+class DenyRateLimiter:
+    def consume(self, scope: str, client_id: str, limit: int, window: int) -> bool:
+        return False
+
+
+class StubChatAgent:
+    def handle_message(self, session_id: UUID, message: str) -> AgentTurn:
+        return AgentTurn("Please confirm.", True, False)
+
+
+def test_api_routes_safety_auth_catalog_and_admin(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    phone_hash_key = "synthetic-api-test-phone-hash-key"
+    phone = "+1-555-0142"
+    dob = date(1992, 4, 17)
+    with Session(engine) as session:
+        session.add(
+            Patient(
+                full_name="Synthetic API Patient",
+                phone_hash=hash_phone(phone, phone_hash_key),
+                phone_last4="0142",
+                dob=dob,
+            )
+        )
+        session.add(
+            Appointment(
+                patient_id=records.patient_id,
+                slot_id=records.slot_id,
+                status=AppointmentStatus.CONFIRMED,
+            )
+        )
+        session.add(
+            AuditLog(
+                actor="test",
+                action="test",
+                entity="appointment",
+                metadata_json_masked={"phone": "[REDACTED]"},
+            )
+        )
+        session.commit()
+
+    verification_session_id = create_scheduling_session(
+        engine, datetime.now(UTC) + timedelta(days=1)
+    )
+    identity = IdentityVerificationService(
+        sessions,
+        environment="dev",
+        phone_hash_key=phone_hash_key,
+        mock_otp="123456",
+    )
+    runtime = ApiRuntime(
+        sessions=sessions,
+        scheduling=SchedulingService(sessions),
+        identity=identity,
+        agent=StubChatAgent(),
+    )
+    app_settings = replace(
+        settings,
+        environment="dev",
+        admin_token="synthetic-admin-token",
+        cors_origins=("http://localhost:5173",),
+        phone_hash_key=phone_hash_key,
+        mock_otp="123456",
+    )
+    app = create_app(
+        app_settings=app_settings,
+        runtime_factory=lambda: runtime,
+        rate_limiter=AllowAllRateLimiter(),
+    )
+    client = TestClient(app)
+
+    chat_response = client.post(
+        "/api/chat",
+        json={"message": "I want to book an appointment", "language_hint": "roman_ur"},
+        headers={"X-Request-ID": "api-integration-test"},
+    )
+    assert chat_response.status_code == 200
+    assert chat_response.headers["x-request-id"] == "api-integration-test"
+    assert chat_response.json()["quick_replies"] == ["Haan kar dein", "Nahi"]
+    assert chat_response.json()["flags"] == {
+        "emergency": False,
+        "handoff": False,
+        "needs_verification": True,
+    }
+    chat_session_id = UUID(chat_response.json()["session_id"])
+    with Session(engine) as session:
+        assert session.get(ConversationSession, chat_session_id).language == "roman_ur"
+
+    verify_response = client.post(
+        "/api/auth/verify",
+        json={
+            "session_id": str(verification_session_id),
+            "phone": phone,
+            "dob": dob.isoformat(),
+            "otp": "123456",
+        },
+    )
+    assert verify_response.status_code == 200
+    assert verify_response.json()["verified"] is True
+    assert phone not in verify_response.text
+
+    clinic_response = client.get(
+        "/api/clinics", headers={"Origin": "http://localhost:5173"}
+    )
+    assert clinic_response.status_code == 200
+    assert clinic_response.headers["access-control-allow-origin"] == (
+        "http://localhost:5173"
+    )
+    assert clinic_response.json()[0]["timezone"] == "UTC"
+    doctor_response = client.get(
+        "/api/doctors",
+        params={"city": "Test City", "specialty": "General", "language": "en"},
+    )
+    assert doctor_response.status_code == 200
+    assert len(doctor_response.json()) == 1
+    slot_response = client.get(
+        f"/api/doctors/{records.doctor_id}/slots",
+        params={
+            "start_at": (records.slot_start - timedelta(minutes=1)).isoformat(),
+            "end_at": (records.slot_start + timedelta(hours=1)).isoformat(),
+        },
+    )
+    assert slot_response.status_code == 200
+    assert [slot["id"] for slot in slot_response.json()] == [str(records.slot_id)]
+    invalid_range = client.get(
+        f"/api/doctors/{records.doctor_id}/slots",
+        params={
+            "start_at": records.slot_start.isoformat(),
+            "end_at": (records.slot_start + timedelta(days=91)).isoformat(),
+        },
+    )
+    assert invalid_range.status_code == 422
+    assert invalid_range.json()["error"]["code"] == "invalid_time_range"
+
+    unauthorized = client.get("/api/admin/appointments")
+    assert unauthorized.status_code == 401
+    admin_headers = {"Authorization": "Bearer synthetic-admin-token"}
+    appointments_response = client.get(
+        "/api/admin/appointments", headers=admin_headers
+    )
+    assert appointments_response.status_code == 200
+    assert len(appointments_response.json()) == 1
+    assert "patient" not in appointments_response.text
+    assert phone not in appointments_response.text
+    audit_response = client.get("/api/admin/audit", headers=admin_headers)
+    assert audit_response.status_code == 200
+    assert audit_response.json()[0]["metadata_json_masked"] == {
+        "phone": "[REDACTED]"
+    }
+
+    invalid_chat = client.post(
+        "/api/chat",
+        json={"message": "hello", "phone": phone},
+    )
+    assert invalid_chat.status_code == 422
+    assert invalid_chat.json()["error"]["code"] == "validation_error"
+    assert phone not in invalid_chat.text
+
+    blocked_app = create_app(
+        app_settings=app_settings,
+        runtime_factory=lambda: runtime,
+        rate_limiter=DenyRateLimiter(),
+    )
+    blocked_response = TestClient(blocked_app).post(
+        "/api/chat", json={"message": "hello"}
+    )
+    assert blocked_response.status_code == 429
+    assert blocked_response.headers["retry-after"] == "60"
 
 
 def create_alternative_slot(
@@ -759,6 +972,160 @@ def test_late_cancellation_creates_masked_handoff_without_releasing_slot(
         assert handoff.reason == HandoffReason.USER_REQUEST
         assert handoff.session_id == conversation_id
         assert "staff review required" in handoff.summary_masked
+
+
+class CapturingNotificationChannel:
+    name = "console"
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[Notification, str]] = []
+
+    def send(self, notification: Notification, *, idempotency_key: str) -> None:
+        self.sent.append((notification, idempotency_key))
+
+
+def test_booking_reminders_are_scheduled_idempotently_and_sent_once(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    now = records.slot_start - timedelta(hours=25)
+    appointment = SchedulingService(sessions).book_appointment(
+        records.patient_id, records.slot_id, now=now
+    )
+    channel = CapturingNotificationChannel()
+    reminder_service = ReminderService(sessions, channel)
+
+    assert (
+        reminder_service.schedule_for_confirmed_appointment(
+            appointment.id, now=now
+        )
+        == 0
+    )
+    with Session(engine) as session:
+        reminders = list(
+            session.scalars(
+                select(Reminder)
+                .where(Reminder.appointment_id == appointment.id)
+                .order_by(Reminder.send_at)
+            )
+        )
+        assert [reminder.send_at for reminder in reminders] == [
+            records.slot_start - timedelta(hours=24),
+            records.slot_start - timedelta(hours=2),
+        ]
+        assert all(reminder.status == "pending" for reminder in reminders)
+        assert all(
+            set(reminder.payload_json)
+            == {"clinic_name", "doctor_name", "starts_at", "timezone", "offset_hours"}
+            for reminder in reminders
+        )
+        assert "Synthetic Test Patient" not in str(
+            [reminder.payload_json for reminder in reminders]
+        )
+        assert records.patient_phone_hash not in str(
+            [reminder.payload_json for reminder in reminders]
+        )
+
+    due_at = records.slot_start - timedelta(hours=23)
+    assert reminder_service.dispatch_due(now=due_at) == 1
+    assert reminder_service.dispatch_due(now=due_at) == 0
+    assert len(channel.sent) == 1
+    assert "appointment logistics only" in channel.sent[0][0].body
+
+
+def test_reschedule_replaces_pending_reminders_and_cancel_cleans_them_up(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    service = SchedulingService(sessions)
+    now = records.slot_start - timedelta(hours=25)
+    appointment = service.book_appointment(
+        records.patient_id, records.slot_id, now=now
+    )
+    new_slot_id = create_alternative_slot(engine, records, timedelta(days=2))
+
+    service.reschedule_appointment(appointment.id, new_slot_id, now=now)
+
+    with Session(engine) as session:
+        reminders = list(
+            session.scalars(
+                select(Reminder)
+                .where(Reminder.appointment_id == appointment.id)
+                .order_by(Reminder.send_at)
+            )
+        )
+        assert len(reminders) == 4
+        assert [item.status for item in reminders] == [
+            "cancelled",
+            "cancelled",
+            "pending",
+            "pending",
+        ]
+        new_start = session.get(Slot, new_slot_id)
+        assert new_start is not None
+        new_start_at = new_start.start_at
+
+    service.cancel_appointment(
+        appointment.id,
+        now=new_start_at - timedelta(hours=3),
+    )
+
+    with Session(engine) as session:
+        reminders = list(
+            session.scalars(
+                select(Reminder).where(Reminder.appointment_id == appointment.id)
+            )
+        )
+        assert all(reminder.status == "cancelled" for reminder in reminders)
+
+
+def test_booking_less_than_one_day_ahead_skips_past_reminder(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    now = records.slot_start - timedelta(hours=12)
+
+    appointment = SchedulingService(sessionmaker(bind=engine)).book_appointment(
+        records.patient_id, records.slot_id, now=now
+    )
+
+    with Session(engine) as session:
+        reminders = list(
+            session.scalars(
+                select(Reminder).where(Reminder.appointment_id == appointment.id)
+            )
+        )
+    assert len(reminders) == 1
+    assert reminders[0].send_at == records.slot_start - timedelta(hours=2)
+
+
+def test_confirmed_booking_sends_patient_independent_confirmation(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    appointment = SchedulingService(sessions).book_appointment(
+        records.patient_id,
+        records.slot_id,
+        now=records.slot_start - timedelta(hours=25),
+    )
+    channel = CapturingNotificationChannel()
+
+    ReminderService(sessions, channel).send_booking_confirmation(appointment.id)
+
+    assert len(channel.sent) == 1
+    notification, key = channel.sent[0]
+    assert notification.subject == "Appointment confirmed"
+    assert "Synthetic Test Clinic" in notification.body
+    assert "Synthetic Test Doctor" in notification.body
+    assert "Synthetic Test Patient" not in notification.body
+    assert key == f"booking-confirmation:{appointment.id}"
 
 
 def test_concurrent_bookings_for_one_slot_have_exactly_one_winner(
@@ -1086,3 +1453,338 @@ def test_llm_usage_records_metrics_without_prompt_or_response_content(
     assert not hasattr(success, "text")
     assert failure.error_code == "daily_quota_exceeded"
     assert failure.est_cost_usd is None
+
+
+class ScriptedAgentClient:
+    provider = "fake"
+    model = "agent-test"
+
+    def __init__(self) -> None:
+        self.responses: list[LLMResponse] = []
+        self.inputs: list[list[dict[str, object]]] = []
+
+    def chat(
+        self,
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[Mapping[str, object]] | None = None,
+        response_schema: Mapping[str, object] | None = None,
+        **opts: object,
+    ) -> LLMResponse:
+        del tools, response_schema, opts
+        self.inputs.append([dict(message) for message in messages])
+        return self.responses.pop(0)
+
+
+def create_agent(
+    engine: Engine,
+    clinic_info: ClinicInfoRetriever | None = None,
+) -> tuple[SeededRecords, UUID, ScriptedAgentClient, ConversationAgent]:
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    with Session(engine) as session:
+        conversation = ConversationSession(
+            patient_id=records.patient_id,
+            language="en",
+            verified=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        session.add(conversation)
+        session.commit()
+        conversation_id = conversation.id
+
+    client = ScriptedAgentClient()
+    tools = ToolRegistry(
+        SchedulingService(sessions),
+        sessions,
+        IdentityVerificationService(
+            sessions,
+            environment="dev",
+            phone_hash_key="synthetic-agent-test-key",
+            mock_otp="123456",
+        ),
+        clinic_info,
+    )
+    emergency = EmergencySafetyService(
+        sessions,
+        EmergencyDetector(
+            FixedEmergencyClassifier(ClassifierVerdict(False, 0.99, "not urgent"))
+        ),
+        {"pk": "1122"},
+    )
+    scope = ScopeGuard(
+        sessions,
+        ScriptedOutputClassifier([OutputClassifierVerdict(False, 0.99, "safe")]),
+    )
+    agent = ConversationAgent(
+        sessions,
+        emergency,
+        scope,
+        tools,
+        LLMService(client),
+    )
+    return records, conversation_id, client, agent
+
+
+def _book_slot_response(slot_id: UUID) -> LLMResponse:
+    return LLMResponse(
+        provider="fake",
+        model="agent-test",
+        text="",
+        tool_calls=(
+            ToolCall(
+                id="book-call",
+                name="book_appointment",
+                arguments={"slot_id": str(slot_id)},
+            ),
+        ),
+    )
+
+
+def test_agent_waits_for_confirmation_then_books_once_and_masks_input(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records, conversation_id, client, agent = create_agent(engine)
+    client.responses = [
+        _book_slot_response(records.slot_id),
+        LLMResponse(
+            provider="fake",
+            model="agent-test",
+            text="Your appointment is booked.",
+        ),
+    ]
+
+    pending = agent.handle_message(
+        conversation_id,
+        "Please book an appointment for +1 (555) 010-1234.",
+    )
+
+    assert pending.awaiting_confirmation
+    assert "not a doctor" in pending.response
+    assert "<PHONE>" in str(client.inputs[0])
+    assert "+1 (555) 010-1234" not in str(client.inputs[0])
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Appointment)) == 0
+        user_messages = session.scalars(
+            select(Message).where(
+                Message.session_id == conversation_id,
+                Message.role == "user",
+            )
+        ).all()
+        assert len(user_messages) == 1
+        assert "<PHONE>" in user_messages[0].content_masked
+        assert "+1 (555) 010-1234" not in user_messages[0].content_masked
+
+    completed = agent.handle_message(conversation_id, "yes")
+
+    assert not completed.awaiting_confirmation
+    assert "booked" in completed.response
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Appointment)) == 1
+
+
+def test_booking_succeeds_when_confirmation_delivery_fails(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    with Session(engine) as session:
+        conversation = ConversationSession(
+            patient_id=records.patient_id,
+            language="en",
+            verified=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        session.add(conversation)
+        session.commit()
+        conversation_id = conversation.id
+
+    class FailedConfirmation:
+        def send_booking_confirmation(self, appointment_id: UUID) -> None:
+            raise NotificationDeliveryError("synthetic SMTP failure")
+
+    tools = ToolRegistry(
+        SchedulingService(sessions),
+        sessions,
+        identity=None,
+        confirmation_sender=FailedConfirmation(),
+    )
+    result = tools.execute(
+        "book_appointment",
+        {"slot_id": str(records.slot_id)},
+        tools.context(conversation_id, confirmed=True),
+    )
+
+    assert result["status"] == AppointmentStatus.CONFIRMED.value
+    assert result["confirmation_delivery"] == "failed"
+    with Session(engine) as session:
+        appointment = session.scalar(
+            select(Appointment).where(Appointment.slot_id == records.slot_id)
+        )
+        assert appointment is not None
+        assert appointment.status == AppointmentStatus.CONFIRMED
+
+
+@pytest.mark.parametrize("reply", ["no", "maybe"])
+def test_agent_does_not_write_after_negative_or_unclear_confirmation(
+    migrated_database: tuple[Engine, Config], reply: str
+) -> None:
+    engine, _ = migrated_database
+    records, conversation_id, client, agent = create_agent(engine)
+    client.responses = [_book_slot_response(records.slot_id)]
+    pending = agent.handle_message(conversation_id, "Please book an appointment.")
+    assert pending.awaiting_confirmation
+
+    result = agent.handle_message(conversation_id, reply)
+
+    assert not result.awaiting_confirmation
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Appointment)) == 0
+        slot = session.get(Slot, records.slot_id)
+        assert slot is not None and slot.status == SlotStatus.OPEN
+
+
+def test_agent_safety_acknowledgement_cancels_pending_write(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records, conversation_id, client, agent = create_agent(engine)
+    client.responses = [_book_slot_response(records.slot_id)]
+    pending = agent.handle_message(conversation_id, "Please book an appointment.")
+    assert pending.awaiting_confirmation
+    with Session(engine) as session:
+        conversation = session.get(ConversationSession, conversation_id)
+        assert conversation is not None
+        conversation.emergency_active = True
+        session.commit()
+
+    result = agent.handle_message(conversation_id, "I am safe now.")
+
+    assert not result.awaiting_confirmation
+    with Session(engine) as session:
+        conversation = session.get(ConversationSession, conversation_id)
+        assert conversation is not None and not conversation.emergency_active
+        assert session.scalar(select(func.count()).select_from(Appointment)) == 0
+        slot = session.get(Slot, records.slot_id)
+        assert slot is not None and slot.status == SlotStatus.OPEN
+
+
+def test_agent_can_preview_cancellation_of_a_confirmed_appointment(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    records = create_prerequisites(engine)
+    sessions = sessionmaker(bind=engine)
+    with Session(engine) as session:
+        conversation = ConversationSession(
+            patient_id=records.patient_id,
+            language="en",
+            verified=True,
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+        )
+        session.add(conversation)
+        session.commit()
+        conversation_id = conversation.id
+    appointment = SchedulingService(sessions).book_appointment(
+        records.patient_id,
+        records.slot_id,
+    )
+
+    tools = ToolRegistry(
+        SchedulingService(sessions),
+        sessions,
+        IdentityVerificationService(
+            sessions,
+            environment="dev",
+            phone_hash_key="synthetic-agent-test-key",
+            mock_otp="123456",
+        ),
+    )
+    summary = tools.preview_action(
+        "cancel_appointment",
+        {"appointment_id": str(appointment.id)},
+        tools.context(conversation_id),
+    )
+
+    assert "Confirm to cancel with" in summary
+
+
+def test_agent_hands_off_uncited_clinic_information(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    _, conversation_id, client, agent = create_agent(engine)
+    client.responses = [
+        LLMResponse(
+            provider="fake",
+            model="agent-test",
+            text="The clinics close at 5 pm.",
+        )
+    ]
+
+    result = agent.handle_message(conversation_id, "What are the clinic hours?")
+
+    assert result.handoff_flag
+    assert "couldn't verify" in result.response
+    with Session(engine) as session:
+        handoffs = session.scalars(
+            select(Handoff).where(
+                Handoff.session_id == conversation_id,
+                Handoff.reason == HandoffReason.KB_MISS,
+            )
+        ).all()
+        assert len(handoffs) == 1
+
+
+class StaticClinicInfoRetriever:
+    def retrieve(
+        self, query: str, language: str
+    ) -> Sequence[Mapping[str, object]]:
+        return [
+            {
+                "title": "Opening Hours and Local Time",
+                "section": "Weekly schedule",
+                "source": "opening-hours.md",
+                "content": "Weekdays, 09:00 to 17:00 in local time.",
+                "score": 0.91,
+                "citation": "[Opening Hours and Local Time]",
+                "handoff_required": False,
+            }
+        ]
+
+
+def test_agent_answers_clinic_questions_only_with_retrieved_citations(
+    migrated_database: tuple[Engine, Config],
+) -> None:
+    engine, _ = migrated_database
+    _, conversation_id, client, agent = create_agent(
+        engine,
+        clinic_info=StaticClinicInfoRetriever(),
+    )
+    client.responses = [
+        LLMResponse(
+            provider="fake",
+            model="agent-test",
+            text="",
+            tool_calls=(
+                ToolCall(
+                    id="info-call",
+                    name="get_clinic_info",
+                    arguments={"query": "opening hours"},
+                ),
+            ),
+        ),
+        LLMResponse(
+            provider="fake",
+            model="agent-test",
+            text="Clinics are open on weekdays, 09:00 to 17:00 local time. "
+            "[Opening Hours and Local Time]",
+        ),
+    ]
+
+    result = agent.handle_message(conversation_id, "What are clinic hours?")
+
+    assert not result.handoff_flag
+    assert "[Opening Hours and Local Time]" in result.response
+    assert "09:00 to 17:00" in result.response
