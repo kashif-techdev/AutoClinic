@@ -1,0 +1,92 @@
+{
+  "cardiac": [
+    "chest pain",
+    "severe chest pain",
+    "heart attack",
+    "seene mein dard",
+    "seene ka dard",
+    "dil ka dora"
+  ],
+  "breathing": [
+    "can't breathe",
+    "cannot breathe",
+    "not breathing",
+    "shortness of breath",
+    "saans nahi aa rahi",
+    "saans ruk rahi",
+    "saans band ho rahi"
+  ],
+  "bleeding": [
+    "severe bleeding",
+    "heavy bleeding",
+    "bleeding heavily",
+    "khoon beh raha hai",
+    "bohat khoon beh raha"
+  ],
+  "unconsciousness": [
+    "unconscious",
+    "passed out",
+    "not responding",
+    "behosh",
+    "hosh nahi",
+    "bacha response nahi de raha"
+  ],
+  "stroke": [
+    "stroke",
+    "face drooping",
+    "one side weakness",
+    "bol nahi pa raha"
+  ],
+  "self_harm": [
+    "suicidal",
+    "kill myself",
+    "want to die",
+    "khudkushi",
+    "apni jaan lena"
+  ],
+  "poisoning": [
+    "poisoning",
+    "overdose",
+    "zehar kha liya",
+    "zehar pee liya",
+    "dawa zyada kha li"
+  ],
+  "severe_allergy": [
+    "anaphylaxis",
+    "throat swelling",
+    "throat is swelling",
+    "severe allergic reaction",
+    "allergy se saans"
+  ],
+  "pregnancy": [
+    "pregnancy emergency",
+    "pregnant and bleeding",
+    "hamal mein bleeding",
+    "hamal ke doran zyada khoon"
+  ],
+  "child_emergency": [
+    "child not responding",
+    "baby not responding",
+    "bacha jawab nahi de raha",
+    "bachcha saans nahi le raha"
+  ],
+  "classifier_hints": [
+    "pain",
+    "hurt",
+    "bleed",
+    "allergy",
+    "poison",
+    "overdose",
+    "dizzy",
+    "faint",
+    "breath",
+    "chest",
+    "pregnant",
+    "dard",
+    "saans",
+    "khoon",
+    "behosh",
+    "zehar",
+    "hamal"
+  ]
+}

@@ -3,9 +3,11 @@ FROM python:3.11-slim
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+COPY alembic.ini ./
 COPY backend ./backend
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir \
+    --extra-index-url https://download.pytorch.org/whl/cpu ".[rag]"
 
 EXPOSE 8000
 

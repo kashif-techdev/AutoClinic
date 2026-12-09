@@ -21,7 +21,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: ruff check backend
+      - run: ruff check backend eval scripts
 
   typecheck:
     name: typecheck
@@ -33,7 +33,7 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: python -m pip install -e ".[dev]"
-      - run: mypy backend/app
+      - run: mypy backend/app eval/run_eval.py scripts/demo.py
 
   test-backend:
     name: test-backend
@@ -62,24 +62,21 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest
+      - run: python eval/run_eval.py --provider fake --skip-rag
 
   test-web:
     name: test-web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Run frontend tests when test files exist
-        run: |
-          if [ -f web/package.json ]; then
-            npm ci --prefix web
-            if find web -path web/node_modules -prune -o -type f -name '*.test.js' -print -quit | grep -q .; then
-              npm test --prefix web
-            else
-              echo "::notice::No frontend test cases exist yet; they will be added with the web phase."
-            fi
-          else
-            echo "::notice::No frontend package exists yet; it will be added with the web phase."
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci --prefix web
+      - run: npm test --prefix web
+      - run: npm run build --prefix web
 
   docker-build:
     name: docker-build
@@ -87,3 +84,4 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: docker build --file backend/Dockerfile --tag autoclinic-api:ci .
+      - run: docker build --file web/Dockerfile --tag autoclinic-web:ci .

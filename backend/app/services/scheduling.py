@@ -22,6 +22,7 @@ from app.db.models import (
     SlotStatus,
     Specialty,
 )
+from app.reminders.planning import cancel_pending_reminders, schedule_reminders
 
 DEFAULT_HOLD_TTL = timedelta(minutes=5)
 CANCELLATION_CUTOFF = timedelta(hours=2)
@@ -294,6 +295,7 @@ class SchedulingService:
                 _clear_hold(slot)
                 session.add(appointment)
                 session.flush()
+                schedule_reminders(session, appointment.id, now=current)
                 session.expunge(appointment)
                 return appointment
         except IntegrityError as error:
@@ -367,6 +369,8 @@ class SchedulingService:
                 _clear_hold(new_slot)
                 appointment.slot_id = new_slot.id
                 session.flush()
+                cancel_pending_reminders(session, appointment.id)
+                schedule_reminders(session, appointment.id, now=current)
                 session.expunge(appointment)
                 return appointment
         except IntegrityError as error:
@@ -430,6 +434,7 @@ class SchedulingService:
             appointment.cancelled_at = current
             slot.status = SlotStatus.OPEN
             _clear_hold(slot)
+            cancel_pending_reminders(session, appointment.id)
             return CancellationResult(
                 appointment_id=appointment.id,
                 cancelled=True,

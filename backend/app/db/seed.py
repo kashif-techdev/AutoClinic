@@ -1,7 +1,5 @@
 """Idempotently seed synthetic development data."""
 
-import hashlib
-import hmac
 from datetime import date, datetime, time, timedelta
 from typing import Any
 from uuid import UUID, uuid5
@@ -21,6 +19,7 @@ from app.db.models import (
     SlotStatus,
     Specialty,
 )
+from app.safety.pii import hash_phone
 
 SEED_NAMESPACE = UUID("6d2927a4-e3e8-4a46-90a0-2431710892b3")
 SLOT_HOURS = (9, 10, 14, 15)
@@ -73,10 +72,6 @@ def _insert_do_nothing(
     if records:
         statement = insert(model).values(records)
         session.execute(statement.on_conflict_do_nothing(index_elements=["id"]))
-
-
-def _phone_hash(phone: str, key: str) -> str:
-    return hmac.new(key.encode(), phone.encode(), hashlib.sha256).hexdigest()
 
 
 def _clinic_records() -> list[dict[str, Any]]:
@@ -169,7 +164,7 @@ def _patient_records(phone_hash_key: str) -> list[dict[str, Any]]:
             {
                 "id": _seed_uuid(f"patient:{index:02d}"),
                 "full_name": f"Synthetic Patient {index:02d}",
-                "phone_hash": _phone_hash(phone, phone_hash_key),
+                "phone_hash": hash_phone(phone, phone_hash_key),
                 "phone_last4": phone[-4:],
                 "dob": date(1980, 1, 1) + timedelta(days=index * 500),
             }
